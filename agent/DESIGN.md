@@ -20,16 +20,16 @@ opencode 认 `PWD`，于是它以为自己在 `run_eval.py` 的启动目录（`<
 
 现在 `core/runner.py` 里有三层，改那个文件前先看懂它们分别挡什么：
 
-1. **`_env()` 里 `env["PWD"] = str(cwd)` + `_isolated_oc_env()`** —— 前者是根因修复，
+1. **`_oc_vars()` 里 `env["PWD"] = str(cwd)` + `_isolated_oc_env()`** —— 前者是根因修复，
    后者把 opencode 的 config / config_dir / XDG 目录整套挪到 `/tmp/oceval-xxx`（跑完即删），
    仓库里不再有任何 opencode 认得的东西。**这一行 PWD 千万别删**。
-2. **写屏障 `_sandbox_prefix()` / `_readonly_framework()`**，三档且开跑时会打印当前档位：
-   `docker`（**默认，2026-09-06 夜加**：模型在容器里干活，仓库压根不挂进去）、
-   `bwrap`（内核级只读 + 仓库被 tmpfs 盖掉，需一次 sudo 放开 AppArmor）、
-   `chmod`（免 sudo 兜底：摘掉整仓库写位，答案册/出题源/保管库连读位一起摘）。
-   `EVAL_SANDBOX=auto|docker|bwrap|chmod|none` 可选，**没有静默降级这一档**。
+2. **写屏障 `_docker_prefix()`，只有 docker 一档**（2026-09-06 夜加；2026-09-26 删掉 bwrap / chmod / none，
+   主人定「只留 docker」）：模型在容器里干活，仓库压根不挂进去；docker 用不了就报错，**绝不降级**。
+   `EVAL_SANDBOX` 只认 `auto` / `docker`，设成已删的档位直接报错。删掉的原因：那几档都在宿主上、同一个 UID 跑，
+   隔离补不全 —— chmod 家目录全可读；bwrap 为连本机 LLM 得共享宿主网络，回环上信任本机来源的服务、
+   按同 UID 放行的桌面会话都连得上（一次安全审查里逐条查实，见 runner.py「写屏障」一节）。
 
-   docker 档强在**换了个思路**：前两档是「仓库在那儿、拦着不让动」，容器是「仓库不存在
+   docker 档强在**换了个思路**：旧的 bwrap/chmod 是「仓库在那儿、拦着不让动」，容器是「仓库不存在
    于这个文件系统里」—— 同 UID 的模型 `chmod` 不回来。实测三样逃逸的报错也从
    `Permission denied` 变成 `No such file or directory`。顺带把泄题通道从「靠环境变量挡」
    变成「容器里根本没有 `~/.claude/CLAUDE.md`、没有祖先 `AGENTS.md`」。

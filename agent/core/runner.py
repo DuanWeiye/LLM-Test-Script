@@ -50,9 +50,8 @@ opencode 的规则文件加载比 CC 更激进，2026-09-06 逐条实测过三�
   1. `_isolated_oc_env()`：每次运行现造一套 **完全在 /tmp、且不在任何 git 仓库里** 的
      opencode 配置目录（config / config_dir / XDG data / cache 全在里面），
      跑完即删。仓库里不再有任何 opencode 认得的东西。
-  2. `_sandbox_prefix()`：写屏障，三档（docker / bwrap / chmod，见下方「写屏障」一节）。
-     默认 auto 选最强的一档，**绝不静默降级**：开跑先打印当前在哪一档。
-     docker 档最强的地方在于换了个思路 —— 不是「仓库在那儿但拦着不让动」，
+  2. `_docker_prefix()`：写屏障，只有 docker 一档（见下方「写屏障」一节），用不了就报错，绝不降级。
+     它换了个思路 —— 不是「仓库在那儿但拦着不让动」，
      而是**仓库压根不存在于容器的文件系统里**，同 UID 的模型 chmod 不回来。
   3. `_framework_fingerprint()`：每次运行前后对框架树（agent/、bare_llm/、
      make_report.py、.git 的 HEAD/index/refs）做内容指纹，**一旦对不上立即抛错中止整轮**。
@@ -75,9 +74,7 @@ SETTINGS = ROOT / "settings"
 # ⚠ 曾经这里是 `OC_HOME = ROOT / "oc_home"`（仓库内的空目录）——**正是它把模型引进了仓库**：
 #   opencode 从配置目录向上找 git 仓库当 project。现在配置目录改为每次运行现造在 /tmp，
 #   见 `_isolated_oc_env()`。仓库内不再保留任何 opencode 配置目录。
-# opencode 二进制装在项目内 vendor/（npm 的 arm64 包），不依赖全局安装，
-# 换机器只要 `cd vendor && npm install` 就能复现同一版本。
-OC_BIN = ROOT.parent / "vendor" / "node_modules" / ".bin" / "opencode"
+# opencode 用镜像里那份（版本钉在 agent/docker/Dockerfile），宿主上不再直接跑 opencode。
 
 # 写屏障 docker 档用的镜像。**镜像标签是评测口径的一部分** —— 里面钉死了 opencode /
 # node / python / pytest 的版本，也就是「模型手上有哪些工具」。换镜像＝换口径，
@@ -144,9 +141,8 @@ class _isolated_oc_env:
     用完整个删掉。
     """
 
-    def __init__(self, model: str, docker: bool = False):
+    def __init__(self, model: str):
         self.model = model
-        self.docker = docker
         self.base = None
 
     def __enter__(self):
@@ -154,16 +150,13 @@ class _isolated_oc_env:
         if not src.exists():
             raise RuntimeError(f"缺 settings/{self.model}.json")
         self.base = Path(tempfile.mkdtemp(prefix="oceval-", dir="/tmp"))
-        if self.docker:
-            # 容器里的 127.0.0.1 是容器自己 —— 不改这一处，模型一个 token 都拿不到。
-            # 只换 host，端口/路径/采样一概不碰（见 _rewrite_baseurl_for_docker）。
-            cfg = json.loads(src.read_text())
-            notes = _rewrite_baseurl_for_docker(cfg)
-            (self.base / "opencode.json").write_text(
-                json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-            _note_once("\n".join(f"[隔离] docker 档改写 baseURL：{n}" for n in notes))
-        else:
-            shutil.copy2(src, self.base / "opencode.json")
+        # 容器里的 127.0.0.1 是容器自己 —— 不改这一处，模型一个 token 都拿不到。
+        # 只换 host，端口/路径/采样一概不碰（见 _rewrite_baseurl_for_docker）。
+        cfg = json.loads(src.read_text())
+        notes = _rewrite_baseurl_for_docker(cfg)
+        (self.base / "opencode.json").write_text(
+            json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        _note_once("\n".join(f"[隔离] docker 档改写 baseURL：{n}" for n in notes))
         for sub in ("config_dir", "data", "cache", "state", "home"):
             (self.base / sub).mkdir()
         return self.base
@@ -175,7 +168,7 @@ class _isolated_oc_env:
 
 
 def _oc_vars(model: str, ocdir: Path, cwd: Path) -> dict:
-    """opencode 认的那几个变量。宿主档并进 os.environ，docker 档逐个 -e 传进容器。
+    """opencode 认的那几个变量，逐个 -e 传进容器。
 
     拆出来是为了 docker 档能**只**把这些送进容器：容器里的环境从「继承了宿主一整套
     无关变量」变成「这份清单里写了什么就有什么」，与镜像一起构成可复现的评测条件。
@@ -202,40 +195,22 @@ def _oc_vars(model: str, ocdir: Path, cwd: Path) -> dict:
     return env
 
 
-def _env(model: str, ocdir: Path, cwd: Path) -> dict:
-    """宿主档（bwrap/chmod/none）用的整份环境：继承 os.environ 再盖上 opencode 那几个。"""
-    env = dict(os.environ)
-    env.update(_oc_vars(model, ocdir, cwd))
-    env.pop("OLDPWD", None)
-    # 评测跑的是本机模型，不需要也不该有任何云端凭据在环境里
-    for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"):
-        env.pop(k, None)
-    return env
-
-
 # ── 第二层：写屏障 ────────────────────────────────────────────────────────
-# 三种实现，能力逐档下降，所以**必须让人知道当前在用哪一种**（绝不静默降级）：
+# 只有 docker 一档：**仓库压根不在容器的文件系统里** —— 不是「拦着不让写」而是「看不见、
+# 够不着」，同 UID 的模型 chmod 不回来。泄题通道也一并消失：容器里没有
+# `~/.claude/CLAUDE.md`、没有宿主的祖先 AGENTS.md。附带好处是环境可复现：
+# 模型手上有哪些工具从「本机 PATH 的偶然」变成镜像里钉死的评测条件。
+# 代价：每次运行多 0.3~0.5 秒容器启动（相对中位 31 秒可忽略，且各模型同等承担）。
+# 前提：docker 可用 + 镜像已 build（`agent/docker/Dockerfile`），用不了就报错，绝不降级。
 #
-#   docker 容器级：**仓库压根不在容器的文件系统里** —— 不是「拦着不让写」而是「看不见、
-#          够不着」，同 UID 的模型 chmod 不回来。泄题通道也一并消失：容器里没有
-#          `~/.claude/CLAUDE.md`、没有宿主的祖先 AGENTS.md。附带好处是环境可复现：
-#          模型手上有哪些工具从「本机 PATH 的偶然」变成镜像里钉死的评测条件。
-#          代价：每次运行多 0.3~0.5 秒容器启动（相对中位 31 秒可忽略，且各模型同等承担）。
-#          前提：docker 可用 + 镜像已 build（`agent/docker/Dockerfile`）。
-#
-#   bwrap  内核级：整个文件系统只读挂载，只有工作目录与本次临时配置目录可写。
-#          模型就算 `cd <repo> && git commit` 也写不动。**这是想要的那种**。
-#          前提：能创建非特权 user namespace。Ubuntu 24.04 起默认被 AppArmor 拦
-#          （`kernel.apparmor_restrict_unprivileged_userns=1`），要一次 sudo 才能放开：
-#             方案A（针对性，推荐）：给 /usr/bin/bwrap 装一条允许 userns 的 AppArmor profile
-#             方案B（一刀切）：sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-#   chmod  同用户级：跑之前把框架树摘掉写权限，跑完恢复。挡得住「顺手改/顺手提交」
-#          （git 会直接报 Permission denied），但**挡不住存心 chmod 回来的模型** ——
-#          同一个 UID 本来就有这个权限。免 sudo，作为兜底。
-#
-# 选择：EVAL_SANDBOX=auto(默认，按 docker → bwrap → chmod 取第一个能用的) |
-#       docker | bwrap | chmod | none
-_BWRAP = shutil.which("bwrap")
+# 2026-09-26 删掉了 bwrap / chmod / none 三档（主人定「只留 docker」），原因是它们都跑在宿主上、
+# 同一个 UID，隔离补不全（一次安全审查里逐条实测）：
+#   chmod  家目录全部可读（别的服务的密钥、~/.ssh、~/.claude），摘掉的权限模型自己能 chmod 回来。
+#   bwrap  盖住 $HOME、/run 并独立 pid/ipc 之后，仍因要连本机 LLM 而共享宿主网络命名空间：
+#          回环上「信任本机来源」的服务、按同 UID 放行的桌面会话（抽象 unix socket 随网络命名空间共享）
+#          都连得上，家目录外同 UID 可读的敏感文件也读得到。
+#          要堵得 --unshare-net 再另做端口转发，而本机的非特权 userns 本来就被 AppArmor 拦着，这一档从没跑起来过。
+# EVAL_SANDBOX 只接受 auto / docker（等价），设成已删的档位直接报错，免得以为自己选到了。
 _SANDBOX_MODE = os.environ.get("EVAL_SANDBOX", "auto")
 
 
@@ -308,18 +283,6 @@ def _rewrite_baseurl_for_docker(cfg: dict) -> list:
     return notes
 
 
-def _bwrap_works() -> bool:
-    """真跑一次再说 —— 装了 bwrap ≠ 能用（AppArmor 那道拦在 exec 之后才报错）。"""
-    if not _BWRAP:
-        return False
-    try:
-        r = subprocess.run([_BWRAP, "--ro-bind", "/", "/", "true"],
-                           capture_output=True, text=True, timeout=20)
-        return r.returncode == 0
-    except Exception:
-        return False
-
-
 _ACTIVE_SANDBOX = None          # 首次运行时定下来，并打印一次，免得跑完才发现没护栏
 
 
@@ -327,31 +290,22 @@ def _pick_sandbox() -> str:
     global _ACTIVE_SANDBOX
     if _ACTIVE_SANDBOX:
         return _ACTIVE_SANDBOX
-    mode = _SANDBOX_MODE
-    if mode == "auto":
-        # 强 → 弱依次取第一个真的能用的。docker 排最前：它是唯一「仓库看不见」的那档。
-        mode = "docker" if _docker_ok() else ("bwrap" if _bwrap_works() else "chmod")
-    if mode == "docker" and not _docker_ok():
+    if _SANDBOX_MODE not in ("auto", "docker"):
         raise RuntimeError(
-            f"EVAL_SANDBOX=docker 但用不了：要么 docker 不可用（当前用户需在 docker 组），"
+            f"EVAL_SANDBOX={_SANDBOX_MODE} 已不支持：2026-09-26 起只有 docker 一档"
+            "（bwrap / chmod / none 在宿主上跑、隔离补不全，已删除，原因见 runner.py「写屏障」一节）。")
+    if not _docker_ok():
+        raise RuntimeError(
+            f"写屏障只有 docker 一档，但它用不了：要么 docker 不可用（当前用户需在 docker 组），"
             f"要么镜像 {_DOCKER_IMAGE} 还没 build。\n"
             f"  cd agent/docker && docker build -t {_DOCKER_IMAGE} .")
-    if mode == "bwrap" and not _bwrap_works():
-        raise RuntimeError("EVAL_SANDBOX=bwrap 但 bwrap 跑不起来（多半是 AppArmor 拦了非特权 "
-                           "user namespace）。放开它，或改用 EVAL_SANDBOX=chmod。")
-    if mode not in ("docker", "bwrap", "chmod", "none"):
-        raise RuntimeError(f"EVAL_SANDBOX 取值非法：{mode}")
-    _ACTIVE_SANDBOX = mode
-    note = {"docker": f"容器隔离（最强，镜像 {_DOCKER_IMAGE}）：仓库不在容器的文件系统里",
-            "bwrap": "内核级只读挂载",
-            "chmod": "同用户级只读（免 sudo 兜底；挡不住存心 chmod 回来的模型）",
-            "none":  "★ 无写屏障 —— 只剩事后指纹核对，出事只能作废重跑"}[mode]
-    print(f"[隔离] 写屏障 = {mode}：{note}", flush=True)
-    return mode
+    _ACTIVE_SANDBOX = "docker"
+    print(f"[隔离] 写屏障 = docker：容器隔离（镜像 {_DOCKER_IMAGE}）：仓库不在容器的文件系统里", flush=True)
+    return _ACTIVE_SANDBOX
 
 
 def _docker_prefix(work: Path, ocdir: Path, model: str, name: str) -> list:
-    """docker 档的命令前缀。后面接的是**容器里那个** opencode，不是宿主 vendor/ 里的。
+    """docker 档的命令前缀。后面接的是**容器里那个** opencode（宿主上已不装 opencode）。
 
     几处不是随手写的：
       --user <宿主uid:gid>  产出文件属主必须是主人 —— 判分要在宿主读工作目录的文件树 diff，
@@ -378,94 +332,6 @@ def _docker_prefix(work: Path, ocdir: Path, model: str, name: str) -> list:
         args += ["-e", f"{k}={v}"]
     args.append(_DOCKER_IMAGE)
     return args
-
-
-def _sandbox_prefix(work: Path, ocdir: Path) -> list:
-    """bwrap 模式下的命令前缀；其它模式返回空列表（由 _readonly_framework 兜底）。"""
-    if _pick_sandbox() != "bwrap":
-        return []
-    repo = ROOT.parent
-    vendor = OC_BIN.parents[2]                 # <repo>/vendor：opencode 二进制在这儿，必须留着
-    return [
-        _BWRAP,
-        "--die-with-parent",          # 父进程没了就一起死，不留孤儿
-        "--ro-bind", "/", "/",        # 整个文件系统只读
-        "--dev-bind", "/dev", "/dev",
-        "--proc", "/proc",
-        # ★ 仓库整个用空 tmpfs 盖住：不只是写不了，是**看都看不到** ——
-        #   答案册 CASEBOOK.md、出题源 cases/、隐藏验收测试 vault/ 全部消失。
-        #   2026-09-06 事故里模型是真的把 CASEBOOK.md 读出来了，只挡写不够。
-        "--tmpfs", str(repo),
-        "--ro-bind", str(vendor), str(vendor),  # 盖完再把二进制挂回来（只读）
-        "--bind", str(work), str(work),         # 只有这两处可写
-        "--bind", str(ocdir), str(ocdir),
-        "--",
-    ]
-
-
-# 只要被测模型读到就等于作废的东西。chmod 模式下运行期间连读权限一起摘掉。
-# （bwrap 模式不需要这份清单：整个仓库被 tmpfs 盖掉了。）
-_ANSWER_KEYS = ("CASEBOOK.md", "CASEBOOK.casebook",
-                "agent/cases", "agent/vault", "agent/baseline.json",
-                "bare_llm/cases_hard.py", "bare_llm/cases_multi.py",
-                "bare_llm/cases_longctx.py", "bare_llm/cases_conflict.py",
-                "bare_llm/full_eval.py", "bare_llm/full_eval_hard.py", "bare_llm/oracles.py")
-
-
-class _readonly_framework:
-    """chmod 模式的写屏障：运行期间把框架树摘掉写位，结束后原样恢复。
-
-    只在 EVAL_SANDBOX=chmod 时生效（bwrap 模式下多此一举）。
-    目录也要摘写位 —— 否则文件删得掉、也能新建，`git checkout`/`git reset` 照样能改树。
-    结果目录 results/ 不动：本进程跑完要往里写。
-    """
-
-    def __init__(self):
-        self.saved = []
-
-    def __enter__(self):
-        if _pick_sandbox() != "chmod":
-            return self
-        # 整个仓库都摘写位，不挑食 —— 第一版只护了 agent/ 与 bare_llm/，
-        # 实测模型直接去改仓库根目录的 README.md 就绕过去了（2026-09-06 加固自测抓到）。
-        repo = ROOT.parent
-        files = []
-        for dirpath, dirnames, filenames in os.walk(repo):
-            dirnames[:] = [d for d in dirnames
-                           if d not in ("results", "__pycache__", ".pytest_cache", "runs")]
-            for name in filenames + dirnames:
-                files.append(Path(dirpath, name))
-        files.append(repo)
-        for f in files:
-            try:
-                mode = f.stat().st_mode
-                self.saved.append((f, mode))
-                os.chmod(f, mode & ~0o222)          # 摘写位
-            except OSError:
-                pass
-        # 答案册这一档连读位也摘掉（同一个 UID 也 open 不了，只有 root 能绕过）
-        for rel in _ANSWER_KEYS:
-            f = repo / rel
-            if not f.exists():
-                continue
-            targets2 = [f] if f.is_file() else [f] + [Path(dp, n)
-                                                     for dp, dn, fn in os.walk(f) for n in fn + dn]
-            for g in targets2:
-                try:
-                    mode = g.stat().st_mode
-                    self.saved.append((g, mode))
-                    os.chmod(g, mode & ~0o777)
-                except OSError:
-                    pass
-        return self
-
-    def __exit__(self, *exc):
-        for f, mode in reversed(self.saved):
-            try:
-                os.chmod(f, mode)
-            except OSError:
-                pass
-        return False
 
 
 # ── 第三层：框架指纹（事后核对，跑出去了立刻知道）────────────────────────────
@@ -572,27 +438,18 @@ def run_agent(model: str, prompt: str, cwd: Path,
     所以对照实验前务必先确认这一档真的传下去了，别拿没生效的旋钮下结论。
     """
     _assert_clean_ancestry(cwd)
-    mode = _pick_sandbox()
-    # docker 档跑的是镜像里那个 opencode，宿主 vendor/ 装没装都无所谓
-    if mode != "docker" and not OC_BIN.exists():
-        raise RuntimeError(f"没找到 opencode 二进制：{OC_BIN}\n"
-                           f"请先 `cd {OC_BIN.parents[2]} && npm install opencode-ai@latest`")
+    _pick_sandbox()                 # docker 不可用就在这里报错，不降级
 
     timeout = int(timeout * _TIMEOUT_MULT)
     # 第三层：跑之前先记框架指纹，跑完立刻核对（见 _assert_framework_intact）
     fp_before = _framework_fingerprint()
 
-    with _isolated_oc_env(model, docker=(mode == "docker")) as ocdir, _readonly_framework():
+    with _isolated_oc_env(model) as ocdir:
         cname = f"oceval-{os.getpid()}-{secrets.token_hex(3)}"
-        if mode == "docker":
-            # 容器内的 opencode（版本钉在镜像里）；容器内环境变量全走 -e，
-            # 这份 env 只是给 docker 客户端自己用的。
-            cmd = _docker_prefix(cwd, ocdir, model, cname) + ["opencode", "run", prompt]
-            env = dict(os.environ)
-        else:
-            cmd = _sandbox_prefix(cwd, ocdir) + [   # bwrap 可用时再加一道内核级只读
-                str(OC_BIN), "run", prompt]
-            env = _env(model, ocdir, cwd)
+        # 容器内的 opencode（版本钉在镜像里）；容器内环境变量全走 -e，
+        # 这份 env 只是给 docker 客户端自己用的。
+        cmd = _docker_prefix(cwd, ocdir, model, cname) + ["opencode", "run", prompt]
+        env = dict(os.environ)
         cmd += [
             "--pure",                       # 不加载任何外部插件
             "--auto",                       # 自动批准权限，等价于 CC 的 bypassPermissions
@@ -609,14 +466,16 @@ def run_agent(model: str, prompt: str, cwd: Path,
                                   timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             timed_out = True
-            if mode == "docker":
-                # 杀掉 docker 客户端 ≠ 容器停了。不显式收掉，容器会攥着工作目录的写权限
-                # 继续跑 —— 判分就可能读到「判完之后才写进去」的文件，比超时本身更坏。
-                subprocess.run(["docker", "rm", "-f", cname],
-                               capture_output=True, timeout=120)
+        finally:
+            # 杀掉 docker 客户端 ≠ 容器停了。不显式收掉，容器会攥着工作目录的写权限
+            # 继续跑 —— 判分就可能读到「判完之后才写进去」的文件，比超时本身更坏。
+            # 放 finally：超时之外的退出（Ctrl-C、OSError）也要收；正常跑完容器已被 --rm 删掉，这里是空操作。
+            try:
+                subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=120)
+            except Exception as e:      # 收不掉也别吞掉原来的异常，只提示一句
+                print(f"[隔离] ⚠ 收容器 {cname} 失败：{e!r}，请手动 docker rm -f", flush=True)
 
-    # ⚠ 指纹必须在 with 之外核对：屏障还开着的时候框架文件是读不到的，
-    #   在里面算指纹会把「被我自己摘了权限」误报成「被模型改了」。
+    # 纵深防御：仓库根本不挂进容器，这里是事后兜底 —— 框架树（含 .git）一旦被动过立即中止整轮
     _assert_framework_intact(fp_before, _framework_fingerprint())
     if timed_out:
         return {"result": "", "tools": [], "num_turns": None, "usage": {},
