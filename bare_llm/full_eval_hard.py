@@ -4,7 +4,7 @@ import sys, json, re, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eval_lib import (chat, extract_code, run_code, run_code_verdict, grade_tool,
                       repeat_chat, repeat_turns, contains_kw, REPEAT, SEED_BASE,
-                      TOOLS, SCRATCH)
+                      repeat_of, TOOLS, SCRATCH)
 from cases_hard import HARD    # 保留的高难单函数题 X1~X6，与 HC 同格式
 from cases_multi import MULTI  # 多轮一致性 MT1~MT4（2026-09-06 新增）
 from cases_longctx import (build_long_doc, ask_long, LONG_CASES,  # 长上下文推理 LR1~LR4
@@ -111,12 +111,13 @@ def num_eq(got, want, tol=0.02):
     try: return abs(float(m.group()) - want) <= tol
     except Exception: return False
 
-def run_hc(model, prompt, test, forbid):
+def run_hc(model, prompt, test, forbid, k=None):
     # 注意：本 harness 不调用 eval()。forbid="eval(" 仅作"检测字符串"，
     # 用于判定模型生成的代码是否偷用 eval(HC4 要求自己解析、禁用 eval)。
     # 模型代码经 run_code 在隔离子进程+15s 超时内执行。
+    k = k or REPEAT
     p = 0; samples = []; parts = []
-    for seed in range(1, REPEAT + 1):
+    for seed in range(1, k + 1):
         r = chat(model, prompt, seed=seed, max_tokens=2000)
         if "error" in r: samples.append({"err": r["error"]}); continue
         code = extract_code(r["content"])
@@ -132,7 +133,7 @@ def run_hc(model, prompt, test, forbid):
         parts.append(v.partial)
         samples.append({"ok": v.passed, "info": v.detail, **v.as_dict(), "tps": r.get("tps"),
                          "finish_reason": r.get("finish_reason"), "reasoning_len": r.get("reasoning_len")})
-    return p, REPEAT, samples, parts
+    return p, k, samples, parts
 
 
 def _infos(samples, n=2):
@@ -147,7 +148,7 @@ def main():
         print(f"\n########## {model} ##########", flush=True)
         out[model] = {}
         for cid, lang, prompt, test, forbid in HC + HARD:
-            p, n, s, parts = run_hc(model, prompt, test, forbid)
+            p, n, s, parts = run_hc(model, prompt, test, forbid, k=repeat_of(cid))
             pm = round(sum(parts) / len(parts), 4) if parts else 0.0
             # ★ 2026-09-06：HC（基础算法）与 X（高难算法）分成两个维度。
             #   实测 HC 已经彻底饱和（96%~100%），而 X 的跨度是 8%~78% ——
@@ -164,31 +165,31 @@ def main():
         for cid, lang, prompt, kind, exp in HR:
             p, n, s = repeat_chat(model, prompt,
                                   lambda r, kind=kind, exp=exp: _grade_reason(r, kind, exp),
-                                  max_tokens=1200)
+                                  k=repeat_of(cid), max_tokens=1200)
             out[model][cid] = {"dim": "reason", "lang": lang, "pass": p, "n": n, "samples": s}
             print(f"  [{cid}/{lang}] reason {p}/{n} (exp={exp}) {_infos(s)}", flush=True)
         for cid, lang, prompt, kws in K:
             p, n, s = repeat_chat(model, prompt,
                                   lambda r, kws=kws: (contains_kw(r.get("content"), kws), ""),
-                                  max_tokens=400)
+                                  k=repeat_of(cid), max_tokens=400)
             out[model][cid] = {"dim": "knowledge", "lang": lang, "pass": p, "n": n, "samples": s}
             print(f"  [{cid}/{lang}] knowledge {p}/{n}", flush=True)
         for cid, lang, prompt, chk in IF:
             p, n, s = repeat_chat(model, prompt,
                                   lambda r, chk=chk: (bool(chk(r.get("content") or "")), ""),
-                                  max_tokens=400)
+                                  k=repeat_of(cid), max_tokens=400)
             out[model][cid] = {"dim": "instruct", "lang": lang, "pass": p, "n": n, "samples": s}
             print(f"  [{cid}/{lang}] instruct {p}/{n}", flush=True)
         for cid, lang, prompt, et, ra, en in TT:
             p, n, s = repeat_chat(model, prompt,
                                   lambda r, et=et, ra=ra, en=en: grade_tool(r, et, ra, en),
-                                  tools=TOOLS, max_tokens=500)
+                                  k=repeat_of(cid), tools=TOOLS, max_tokens=500)
             out[model][cid] = {"dim": "tool", "lang": lang, "pass": p, "n": n, "samples": s}
             print(f"  [{cid}/{lang}] tool {p}/{n} | {_infos(s)}", flush=True)
         # 约束冲突：注意 IFC4 是**无冲突对照组**，误报也算错 —— 没有它的话，
         # 模型只要见到长约束列表就喊「有冲突」即可满分。
         for cid, lang, prompt, grade, mt in CONFLICT:
-            p, n, s = repeat_chat(model, prompt, grade, max_tokens=mt)
+            p, n, s = repeat_chat(model, prompt, grade, k=repeat_of(cid), max_tokens=mt)
             out[model][cid] = {"dim": "conflict", "lang": lang, "pass": p, "n": n, "samples": s}
             print(f"  [{cid}/{lang}] conflict {p}/{n} | {_infos(s)}", flush=True)
         # 长上下文推理：接替已退役的 NIAH。整卷共用同一篇台账长文 ——
@@ -197,8 +198,9 @@ def main():
         doc = build_long_doc()
         first_lr = True
         for cid, lang, q, grade, mt in LONG_CASES:
+            kk = repeat_of(cid)
             pp, ss = 0, []
-            for i in range(REPEAT):
+            for i in range(kk):
                 try:
                     r = ask_long(model, doc, q, max_tokens=mt, seed=SEED_BASE + i + 1)
                 except Exception as e:
@@ -211,12 +213,12 @@ def main():
                 if first_lr:
                     print(f"  (长文实际 {r.get('prompt_total')} tok，目标 {TARGET_TOKENS})", flush=True)
                     first_lr = False
-            out[model][cid] = {"dim": "longctx", "lang": lang, "pass": pp, "n": REPEAT, "samples": ss}
-            print(f"  [{cid}/{lang}] longctx {pp}/{REPEAT} | {_infos(ss)}", flush=True)
+            out[model][cid] = {"dim": "longctx", "lang": lang, "pass": pp, "n": kk, "samples": ss}
+            print(f"  [{cid}/{lang}] longctx {pp}/{kk} | {_infos(ss)}", flush=True)
         # 多轮一致性：唯一走 repeat_turns 的一组（grade 收的是整轮对话的响应列表）。
         # max_tokens 给得比单轮题宽：四轮累计下来，最后一轮的上文已经不短了。
         for cid, lang, turns, grade, mt, dim in MULTI:
-            p, n, s = repeat_turns(model, turns, grade, max_tokens=mt)
+            p, n, s = repeat_turns(model, turns, grade, k=repeat_of(cid), max_tokens=mt)
             out[model][cid] = {"dim": dim, "lang": lang, "pass": p, "n": n, "samples": s}
             print(f"  [{cid}/{lang}] {dim} {p}/{n} | {_infos(s)}", flush=True)
         for cid, lang, prompt in BR:

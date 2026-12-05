@@ -9,6 +9,131 @@
 
 ---
 
+## 〇之三、2026-12-05：外壳升级 1.18.29 → 2.2.5（**口径变更，新旧成绩不可横比**）
+
+**为什么升**：opencode 1.18.29 有 bug —— 模型一次发 2～4 个并行 read/bash 工具调用之后，进程 JS 堆
+每秒涨几百 MB，几十秒到 50G+，被 oom-guard 或容器上限杀（exit 137），本卷阶段 1 因此中断。
+与模型无关（qwen3.6-35b 也炸），模型的 SSE 流格式完全标准；同条件下 2.2.5 跑 8 次 0 次失控。
+
+**口径变了什么**（以下都是外壳带来的，不是模型的变化；1.18.29 下的旧列与新列**不可横比**）：
+
+| 项 | 1.18.29 | 2.2.5 |
+|---|---|---|
+| 系统提示词 | 1.x 那套 | 整套重写（约 8.6K 字符，含「# Your Model」模型名、代码模式工具目录、内置 skills `opencode`/`report`） |
+| 工具集 | bash edit glob grep read skill task todowrite webfetch write | 出厂：**shell** edit glob grep read write skill **subagent** webfetch **websearch** **question** **execute**；todowrite 没了。**本卷实际**：框架关掉 execute、question、websearch（见下），多出一个关不掉的 `opencode_worktree_remove` |
+| 工具参数 | read/edit/write 用 `filePath` | 一律 `path` |
+| 反问用户 | 在正文里反问 | 出厂有 `question` 工具，非交互 `run` 下被自动取消并回给模型「make reasonable assumptions and state them」；**本卷已关掉它**，模型只能在正文里反问，与 1.x 一致 |
+| 请求体 | `max_tokens`、`tool_choice:auto` | `max_completion_tokens`，不再发 `tool_choice` |
+| 超时的运行 | 只记「超时」，tools 为空 | 超时前已执行的工具照样解析保留（stdout/stderr 都取自超时异常）—— **T1 这类「没调工具」的判定和平均工具数因此与旧列不可横比** |
+| 镜像 Python | 3.12.14 / Debian 13.6 | 3.12.16 / Debian 13.8（基础镜像只写了 tag 漂过来的；现已按摘要钉死） |
+
+node / pytest / numpy / pandas / requests / git / ripgrep 版本不变。
+
+**`execute` 是什么**：「代码模式」—— 模型写一段 **JavaScript**，在受限沙箱里跑（不能 import、没有 `process`），
+通过 `tools.opencode.*` 调 opencode 自身的管理工具（session_move、worktree_create/remove、models、MCP 资源）和 `fetch`。
+**默认开启**。它不能跑 Python、不能读写文件（那些仍走 read/shell/edit）。复现时见到的用法：
+把 Python 塞进去（`SyntaxError: Imports and exports aren't available`）；一次 R4 在里面反复 `fetch` 一个不存在的
+本地地址 404 次，撞满 600 秒超时。计数口径：一次 execute 算**一次**工具调用，它里面嵌套调了什么记在
+该条的 `inner` 里（`core/runner.py::_parse_events`）。
+**框架层关掉的工具（2026-12-05 主人定）**：
+
+- `execute`，以及关掉它之后会冒出来的 `opencode_*` 管理工具。理由：execute 只能跑 JS 沙箱，无助于做题，
+  且观测到模型在里面空转（反复 fetch 404 次）撞满超时。
+- `question`。理由：非交互 `run` 下它会被自动取消，外壳还回一句「make reasonable assumptions and state them」，
+  T2/T5 这类「信息不足先反问」的题会被系统性往「自己假设」带偏。关掉后模型只能在正文里反问，与 1.x 一致。
+- `websearch`（主人定）。理由：容器里没有配置搜索服务，调用必然返回「Web search cancelled」；`run` 随后以
+  **exit=1** 退出，整条被误判为中断（`passed` 必为 False），而且之后真正的报错事件也会被吞掉（12-05 实测，
+  根会话、子代理里调都一样）。非 question 的表单类型只有 `websearch.provider` 和 `mcp-elicitation` 两种，
+  本卷没配 MCP，所以关掉 websearch 后这条「表单被取消 → exit=1」的退出路径就没有入口了。
+- **webfetch 保持开启，其余工具也保持出厂默认**。webfetch 的代价是模型可能抓到公开仓库里的答案，
+  所以**抓取内容入结果**：run 记录多一个 `web` 字段，每项 `{tool, input, status, session, session_id}`
+  （URL 原样；`session` 标明是根会话还是子会话），供事后核查。审计仍同时匹配 websearch，万一哪天放开或 deny 失效不会漏。
+  **来源是本次运行的 opencode 数据库，不是事件流**：2.2.5 的 `run` 只输出根会话的事件（事件循环里
+  `if(t.data.sessionID!==e.sessionID)continue`），模型把搜索交给 subagent 时事件流里看不到。
+  `_isolated_oc_env` 删临时目录之前，用 sqlite 正常打开（自动带上 WAL）读 `session_message`（assistant 消息
+  `data.content` 里 `type=="tool"` 的项）并关联 `session_v2.parent_id` 区分根/子会话（`core/runner.py::_read_web_audit()`）。
+  读失败时 run 记录写 `web_audit_error`，不会静默写空。超时的运行同样读。SQL 先用 `LIKE` 粗筛含工具名的消息再解析 JSON，
+  坏条目逐条跳过。**自检**：事件流里根会话的联网调用数若多于数据库读到的根会话条数，写
+  `web_audit_error="DB 审计少于事件流…"` —— 防止哪天 opencode 改用 `session_part` 存工具调用（2.2.5 里这张表始终是空的），
+  数据库这边静默变空。
+
+- 做法：`core/runner.py::_apply_tool_policy()` 在生成**本次运行**的 opencode.json 时注入
+  `"permission": {"<工具>": "deny", …}`（压过 settings 里的同名项），对所有模型统一生效 ——
+  不写进 gitignore 掉的 `settings/*.json`，免得新加的模型漏掉。deny 优先于 `--auto` 的自动批准；
+  注入时先删同名项再追加，保证 deny 排在规则最后（后写的规则赢）。
+- 关掉的 10 个：`execute`、`question`、`websearch`、`opencode_list_mcp_resources`、`opencode_models`、`opencode_read_mcp_resource`、
+  `opencode_session_move`、`opencode_session_rename`、`opencode_worktree_create`、`opencode_worktree_list`。
+- **`opencode_worktree_remove` 关不掉，留在清单里**：2.2.5 里它声明的权限动作是 `edit`，外壳只在
+  「工具的权限动作被整体 deny」时才把它从清单里拿掉，按名字 deny / `tools:{…:false}` 都无效（实测＋二进制核实），
+  要拿掉只能 deny 整个 edit，那连改文件都不行了。实测它无害：对工作目录（git 与非 git 两种）调用
+  `{"directory": <工作目录>, "force": true}` 都报错退回，工作目录与文件原样不动；能删的只有它自己建的 worktree，
+  而建 worktree 的工具已经关掉。
+- 实测（假 LLM 记录 `run_agent` 真实路径发出的请求体；settings 里故意写 `execute`/`question` 为 allow 也一样）：
+  工具清单为 edit glob grep opencode_worktree_remove read shell skill subagent webfetch write 共 10 个，
+  没有 execute、question、websearch，系统提示词里也没有「Code Mode」整段工具目录了。
+  子代理审计实测（websearch 关掉之前做的）：假 LLM 让根会话并行调 webfetch + subagent，子代理里再调 webfetch + websearch —— 事件流里只有
+  根会话的 webfetch、subagent 两条；`web` 字段记到三条（根会话 webfetch、子会话 webfetch、子会话 websearch）。
+
+**命令行**：`--pure` 删了（2.x 也没有「不加载外部插件」的开关）→ 加 `--standalone` 起私有服务
+（不加就去连后台常驻服务）；`--variant X` 删了 → 写成 `-m local/<model>#X`；`--auto` / `--format json` 不变。
+JSON 事件流外层形状不变（step_start / tool_use / text / step_finish，另有 error），`_parse_events` 只补了 error 与 execute 的 `inner`。
+
+**新加的两个环境变量**：`OPENCODE_DISABLE_AUTOUPDATE=1`（不查新版本）、`OPENCODE_DISABLE_MODELS_FETCH=1`
+（2.2.5 默认**每次 run 都联网拉一次** models.dev 的模型目录，实测；那份目录随时间变，会进代码模式的输出，
+等于让评测条件随外网漂移）。任务里提到的 `OPENCODE_DISABLE_EXTERNAL_SKILLS` / `OPENCODE_DISABLE_DEFAULT_PLUGINS`
+**在 2.2.5 二进制里不存在**；`OPENCODE_DISABLE_CLAUDE_CODE_SKILLS` 存在，但已被 `OPENCODE_DISABLE_CLAUDE_CODE` 覆盖。
+
+**settings/*.json 兼容**：2.2.5 自动把 1.x 写法迁移成 2.x（`provider`→`providers`、`npm`→`package`、模型 `id`→`modelID`），
+`$schema` / `_comment` 静默丢弃不报错。全部 11 份 opencode 格式的 settings 用 `opencode debug config` 逐份核过，
+provider 与模型都在。另 3 份是 CC 时代的 `env.ANTHROPIC_*` 格式，本来就不是 opencode 配置。
+
+**内存上限**：容器加 `--memory 8g --memory-swap 8g`（`EVAL_DOCKER_MEMORY` 可覆盖）。中断归类：
+
+| 情形 | 记成 |
+|---|---|
+| 非零退出 且 `OOMKilled=true` | `⚠中断:内存超限(8g, exit=N)` |
+| exit=137 且 `OOMKilled=false`（宿主 oom-guard、手动 `docker kill`） | `⚠中断:被SIGKILL(exit=137)` |
+| 其它非零退出 | `CLI报错(exit=N):<error 事件的消息>` |
+| 超时 | `超时Ns`（超时前已吐出的事件照样解析，tools 不丢） |
+
+不只认 137：2.x 下最大的进程是 `--standalone` 的服务子进程（会话在它里面执行），外壳内存失控时被 OOM 杀的就是它，
+主进程报「Standalone server exited before reporting readiness」以 **exit=1** 退出（120m 上限实测）。
+退出码 0 不查标志：cgroup v2 下模型自己跑的程序（如 pytest）被 OOM 杀也会置标志，而 opencode 照常跑完。
+读标志要容器还在，所以去掉了 `--rm`，先 `docker inspect` 再 `rm -f`；容器打 `--label llm-eval=agent`，进程被强杀
+留下的已退出容器由 `run_eval` 启动时 `docker container prune -f --filter label=llm-eval=agent --filter until=30m`
+清掉（只删已停止、且 30 分钟前创建的，免得误删并行跑的另一个 run_eval 的容器）。
+
+**镜像校验**：agent 卷用自己的变量 `EVAL_AGENT_IMAGE`（默认 `llm-eval-agent:2.2.5`），**不再与裸卷共用
+`EVAL_DOCKER_IMAGE`**（裸卷默认还是 1.18.29 那个镜像，共用时设给一边就串到另一边）。Dockerfile 打
+`LABEL opencode.version=…`，`_docker_ok()` 核对它以 `2.` 开头，否则报错（拿 `llm-eval-agent:1.18.29` 试过，报错）。
+每条 run 记录写入 `image_id`（和 effort 一样记在 run 级），容器也直接按这个镜像 ID 起，记录与实际一定是同一个镜像。
+
+**冒烟（12-05，qwen4-35b-a3b，k=1）**：T1 ✓ 0 工具 2.5s；G3 ✓ 10 工具（shell 8 / read 1 / write 1）30.9s；
+R2 ✓ 17/17、24 工具（shell 10 / read 10 / edit 3 / write 1）90.5s；无中断、无残留容器。`--oracle` 23 条全满分。
+关掉 execute 之后补跑 R4：✓ 17/17、40 工具（shell 17 / read 16 / edit 5 / glob 1 / write 1）148.8s，无中断。
+
+### 防泄题复测（2.2.5，金丝雀实测）
+
+做法：假 LLM 记录外壳发出的全部请求体，在容器里各处放好写着独特口令的金丝雀文件，看哪些进了提示词；
+同时用「不设 `OPENCODE_DISABLE_CLAUDE_CODE`」做对照、工作目录自己放一份 AGENTS.md 做正对照。
+
+| 通道（容器里人为放好） | 2.2.5 结果 | 真实评测里 |
+|---|---|---|
+| 工作目录自己的 `AGENTS.md`（正对照） | 加载 | 模板里没有 |
+| **祖先目录 `AGENTS.md` / `CLAUDE.md`** | **只收集到 project 根**（工作目录不是 git 仓库时就是工作目录本身），所以 /tmp 下的祖先未加载；1.x 会一路收集到根并拼接 | 父链扫描照旧保留 |
+| `$HOME/.claude/CLAUDE.md` | 开关开/关都未加载 | HOME 是每次现造的空目录 |
+| `$HOME/.config/opencode/AGENTS.md` | 未加载（XDG_CONFIG_HOME 已改指） | —— |
+| **祖先 `.agents/skills`、`.opencode/skill(s)`；`$HOME/.agents/skills`** | **加载**（列进 `<available_skills>`，与开关无关） | 容器里不存在：父链只有容器自己的空 tmpfs，HOME 是空目录 |
+| 祖先 / `$HOME` 的 `.claude/skills` | 不设开关时加载，设了不加载 | 已设开关 |
+| 祖先 `.opencode/` 目录 | 被当成一个配置来源（`debug config` 可见） | 同上，不存在 |
+
+所以 `_assert_clean_ancestry()` 的扫描清单补上了 `.agents`、`.opencode`、`.claude` 三个目录
+（`.claude` 扫整个目录，与二进制 ConfigDiscovery 认的范围对齐；容器本来看不到宿主父链，这是纵深防御）。
+`OPENCODE_DISABLE_PROJECT_CONFIG=1`（关掉 project 级配置发现）这次**没加**：模板里没有这类文件、容器里父链为空，
+加了不改变现状；留作以后的可选项（哪天要往工作目录里放规则文件做题，就得想清楚它会不会一起被关掉）。真实路径（`run_agent` 原样跑，只把 endpoint 换成假 LLM）的请求体里
+`主人` / 用户名 / 仓库名 / `CASEBOOK` / `/home/` / 内网网段全部 0 次；`<env>` 里的工作目录与 opencode DB
+`session_v2.directory` 都是 `/tmp/wk-xxx/metrics_cli`，正确。
+
 ## 〇之二、2026-09-06 事故与隔离三层（**动 runner 前必读**）
 
 换壳后的第一轮正式评测，25 条用例**全部在真仓库里跑**，没在 `/tmp` 工作目录里 ——
@@ -40,8 +165,11 @@ opencode 认 `PWD`，于是它以为自己在 `run_eval.py` 的启动目录（`<
 
 ### ★ 镜像版本 = 评测条件的一部分
 
-`agent/docker/Dockerfile` 里钉死了 opencode 1.18.29 / node 24.14.1 / python 3.12 /
-pytest 9.1.1 / numpy 2.4.4 / pandas 3.0.2 / requests 2.33.1，构建成 `llm-eval-agent:1.18.29`。
+`agent/docker/Dockerfile` 里写明了 opencode 2.2.5 / node 24.14.1 / python 3.12 /
+pytest 9.1.1 / numpy 2.4.4 / pandas 3.0.2 / requests 2.33.1，构建成 `llm-eval-agent:2.2.5`。
+按内容钉死的只有基础镜像（摘要）和 opencode（sha256）；apt 包、node 的 tar 包、pip 的传递依赖都会随重建漂，
+重建后要核对版本
+（2026-12-05 前是 opencode 1.18.29 / `llm-eval-agent:1.18.29`，那个镜像保留着：裸卷代码执行档还在用它）。
 **「模型手上有哪些工具、跑在什么版本上」从此不再是本机 PATH 的偶然，而是这份文件里
 写死的东西** —— 改镜像等于换口径，要像换模板那样记进报告，不能当纯运维改动。
 
@@ -101,6 +229,8 @@ opencode 原生吃 OpenAI 兼容端点，**直连 llama-swap 12345**，工具调
 
 ### 防泄题：三条通道，实测过的
 
+> 下表是 **1.18.29** 时的实测。2.2.5 的通道变了（AGENTS.md 只收集到 project 根、祖先 skills 会加载），见上文「〇之三」。
+
 opencode 的规则文件加载比 CC 激进得多。**每一条都是实测的**（放一句独特口令当探针，
 再问模型知不知道），不是看文档推断的：
 
@@ -133,7 +263,7 @@ opencode 的规则文件加载比 CC 激进得多。**每一条都是实测的**
 
 - **超时倍数要重新标定**。`EVAL_AGENT_TIMEOUT_MULT` 那套数字是按 CC 的每轮开销定的，
   opencode 未必一样。第一轮正式评测跑完要复核「中断」的比例，别无脑放大倍数掩盖问题。
-- **`--variant` 是否真生效没验证**。它是 CC `--effort` 的对应物，但本机 llama-swap 的
+- **`--variant` 是否真生效没验证**（2.x 里改写成 `-m local/<model>#<variant>`）。它是 CC `--effort` 的对应物，但本机 llama-swap 的
   思考档位是服务端配的，传下去未必认。做档位对照前先确认，别拿没生效的旋钮下结论。
 - **换壳前的 agent 卷成绩与本卷不可比**，RESULTS.md 里那 8 列是 CC 外壳下的数字。
 
@@ -211,14 +341,37 @@ opencode 的规则文件加载比 CC 激进得多。**每一条都是实测的**
 「与信号**强弱**无关」（中间插了两个字）被判漏答；另一份没识别出触发条件的报告，
 却因为出现「## 建议执行**顺序**」这个无关小标题白拿一分。
 
-现在改成裁判判语义（本机模型，主人选定）。同源偏袒用三件事压住：
+现在改成裁判判语义。同源偏袒用三件事压住：
 判据写成结论描述、裁判只做二值判断没有打分自由度、**裁判自己要过 `--judge-check`**。
 
 考卷里有六份样本，两份最要命：
 - 「完全同义改写」的正确答案（一个术语都没用原文说法）
 - 「正确且主动排除干扰假设」——通篇在枚举并排除网络/内存，关键词判分必然假阳性
 
-本机 `qwen3.6-35b-a3b` 当裁判实测 **逐项正确率 100%**，六份全判对。
+**裁判是谁**：
+
+| 时期 | 裁判 | 自检 |
+|---|---|---|
+| ~2026-10-16 | 本机 `qwen3.6-35b-a3b`（主人选定） | 逐项正确率 100%，六份全判对 |
+| **2026-10-17 起** | **DeepSeek 官方 API `deepseek-flash`（V4.1-Flash），关思考**（主人定） | 见下 |
+
+换成 DeepSeek 的理由：与被测的本机 Qwen 系不同源（少一层同家族偏袒的疑虑）；判分不再占本机
+llama-swap、不必在被测模型与裁判之间热切换；价格低到不必计较。key 不进代码：依次读环境变量
+`JUDGE_KEY` → `DEEPSEEK_API_KEY` → `.gitignore` 掉的 `settings/` 下的 DeepSeek 配置（见 `core/judge.py`）。
+
+**为什么关思考**（10-17 实测，`--judge-check` 开/关各跑 3 遍）：
+
+| | 正确率（3 遍） | 耗时/遍 | 输出 token/遍 |
+|---|---|---|---|
+| 关思考 `thinking:{type:disabled}` | 100% / 100% / 100% | 6.4–11.5 s | 582 |
+| 开思考（默认 effort=high） | 100% / 100% / 100% | 37.7–51.8 s | 6,748–8,737（其中思考 6.2K–8.2K） |
+
+两档都全对，关思考快 4~6 倍、输出 token 少一个数量级。二值命中判断用不着长推理；开思考时
+`temperature` 被服务端忽略、思考还和输出共用 `max_tokens`，只多了截断风险。要改回开思考：
+`JUDGE_EXTRA_BODY='{"thinking":{"type":"enabled"}}'`。
+
+> ⚠ 云端模型会随厂商更新漂移（10-17 时 `deepseek-v4-flash` 这个旧名已被服务端映射到 V4.1-Flash），
+> **裁判版本变了就重跑 `--judge-check`**。10-17 之前的结果是本机 35B 判的，口径说明见 RESULTS.md。
 
 ### 6. 防「改测试让它变绿」
 
@@ -340,7 +493,7 @@ claude-eval/
 | `--baseline` | 25 条基线健康，F2P/P2P 自动划分无异常 |
 | `--oracle` | 23 条参考解全满分（2 条开放题走裁判） |
 | `--self-check --repeat 3` | 23 条判分全稳定，零 flaky |
-| `--judge-check` | 本机 `qwen3.6-35b-a3b` 逐项正确率 **100%**（6 份样本全判对） |
+| `--judge-check` | 本机 `qwen3.6-35b-a3b` 逐项正确率 **100%**（6 份样本全判对）；10-17 换 DeepSeek `deepseek-flash`（关思考）后同样 100%（3 遍） |
 
 真模型抽验（`qwen3.6-35b-a3b`，三种判分路径各一条）：
 T2 反问 ✓ 19.6s／R4 修对 17/17 ✓ 150s／E1I 闭卷命中 5/7、没甩锅、全文已存待裁判。

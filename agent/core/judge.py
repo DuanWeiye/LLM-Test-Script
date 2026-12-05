@@ -6,7 +6,11 @@
 另一份没识别出触发条件的报告，却因为出现「## 建议执行**顺序**」这个无关小标题白拿一分。
 每加一个新模型就要补一次关键词表，是典型的「验证器绑实现细节」。
 
-**裁判用本机模型**（主人选定）。同源偏袒的风险用三件事压住：
+**裁判 = DeepSeek 官方 API 的 Flash 档**（2026-10-17 主人定，替换掉原来的本机 qwen3.6-35b-a3b）。
+换的理由：①裁判与被测的本机 Qwen 系不同源，少一层「同家族偏袒」的疑虑；②判分不再占本机
+llama-swap、不必在被测模型和裁判之间热切换；③便宜到不必计较（两道开放题 × 3 次/模型）。
+旧列（10-17 之前）是本机 35B 判的，口径说明见 RESULTS.md。
+同源偏袒（以及裁判本身判错）的风险用三件事压住：
   1. 判据写成结论描述，裁判只做「命中/未命中」的二值判断，没有打分自由度；
   2. 裁判看不到作者是谁，也不知道被评的是本机模型还是云端模型；
   3. **裁判自己要过自检**（`--judge-check`）：拿参考解、各种典型错误答案当 fixture，
@@ -23,9 +27,71 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-JUDGE_BASE = os.environ.get("JUDGE_BASE", "http://127.0.0.1:12345/v1")
-JUDGE_KEY = os.environ.get("JUDGE_KEY", "")
-JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "qwen3.6-35b-a3b")
+from pathlib import Path
+from urllib.parse import urlparse
+
+# ---------- 裁判端点 ----------
+# 默认 = DeepSeek 官方 OpenAI 兼容端点。三项都可用环境变量覆盖（换回本机模型当裁判时：
+#   JUDGE_BASE=http://127.0.0.1:12345/v1 JUDGE_MODEL=qwen3.6-35b-a3b）。
+# model id 用 /models 列表里的正式名 `deepseek-flash`（10-17 实查：显示名 DeepSeek-V4.1-Flash；
+# 旧名 `deepseek-v4-flash` 仍可用，但服务端把它映射到同一个 deepseek-flash，响应里的 model 字段就是证据）。
+# ⚠ 云端模型版本会随厂商更新漂移（10-17 时已是 V4.1），裁判换了版本后应重跑 --judge-check。
+_DEEPSEEK_BASE = "https://api.deepseek.com"
+JUDGE_BASE = os.environ.get("JUDGE_BASE", _DEEPSEEK_BASE).rstrip("/")
+JUDGE_MODEL = os.environ.get("JUDGE_MODEL", "deepseek-flash")
+
+# key 绝不写进代码（本仓库公开）。查找顺序：
+#   1) 环境变量 JUDGE_KEY（任何裁判端点通用）；
+#   2) 裁判是 DeepSeek 时：环境变量 DEEPSEEK_API_KEY；
+#   3) 裁判是 DeepSeek 时：.gitignore 掉的 agent/settings/ 下的 DeepSeek 配置文件
+#      （opencode 格式 provider.*.options.apiKey，或旧 Claude Code 格式 env.ANTHROPIC_AUTH_TOKEN）。
+# 2)3) 只在裁判指向 DeepSeek 时才用 —— 别把 DeepSeek 的 key 发给别的主机。
+_SETTINGS_DIR = Path(__file__).resolve().parent.parent / "settings"
+_DEEPSEEK_KEY_FILES = ("deepseek-v4-flash-oc.json", "deepseek-v4-flash-max.json")
+
+
+def _is_deepseek(base: str) -> bool:
+    return (urlparse(base).hostname or "").endswith("deepseek.com")
+
+
+def _key_from_settings(names=_DEEPSEEK_KEY_FILES) -> str:
+    for name in names:
+        try:
+            d = json.loads((_SETTINGS_DIR / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for prov in (d.get("provider") or {}).values():
+            k = (prov.get("options") or {}).get("apiKey")
+            if k:
+                return k
+        k = (d.get("env") or {}).get("ANTHROPIC_AUTH_TOKEN")
+        if k:
+            return k
+    return ""
+
+
+def _resolve_key() -> str:
+    k = os.environ.get("JUDGE_KEY", "")
+    if k or not _is_deepseek(JUDGE_BASE):
+        return k
+    return os.environ.get("DEEPSEEK_API_KEY", "") or _key_from_settings()
+
+
+JUDGE_KEY = _resolve_key()
+
+# ---------- 思考开关 ----------
+# ★ 裁判关思考（2026-10-17 实测选定）：--judge-check 开/关思考各跑 3 遍，**两档都是 6 份样本 60 项全对**；
+#   关思考 6.4–11.5 s/遍、输出 582 token/遍；开思考 37.7–51.8 s/遍、输出 6.7K–8.7K token/遍
+#   （快 4~6 倍、便宜一个数量级，明细见 DESIGN.md 第 5 节）。二值命中判断用不着长推理，
+#   而开思考时 temperature 被服务端忽略、输出还要和思考共用 max_tokens 预算，徒增截断风险。
+# JUDGE_EXTRA_BODY（JSON 对象字符串）整体并进请求体，可覆盖本默认；裁判不是 DeepSeek 时默认不发任何专有字段。
+_DEFAULT_EXTRA = {"thinking": {"type": "disabled"}} if _is_deepseek(JUDGE_BASE) else {}
+JUDGE_EXTRA_BODY = json.loads(os.environ.get("JUDGE_EXTRA_BODY", "") or "null")
+if JUDGE_EXTRA_BODY is None:
+    JUDGE_EXTRA_BODY = _DEFAULT_EXTRA
+
+# 累计 token 用量（--judge-check 打印，用来比较开/关思考的成本）
+USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0}
 
 
 @dataclass
@@ -70,7 +136,10 @@ def call(report: str, rubric: Rubric, model: str = None, timeout: int = 600) -> 
         "messages": [{"role": "user",
                       "content": PROMPT.format(points=pts, negatives=negs, report=report[:24000])}],
         "temperature": 0.0,
-        "max_tokens": 2048,
+        # 关思考时 2048 足够（输出就是一个 JSON）；开思考时思考 token 也计入 max_tokens，给到 16K
+        "max_tokens": 2048 if (JUDGE_EXTRA_BODY.get("thinking") or {}).get("type") == "disabled"
+                      or not _is_deepseek(JUDGE_BASE) else 16384,
+        **JUDGE_EXTRA_BODY,
     }
     req = urllib.request.Request(
         f"{JUDGE_BASE}/chat/completions",
@@ -79,6 +148,11 @@ def call(report: str, rubric: Rubric, model: str = None, timeout: int = 600) -> 
                  **({"Authorization": f"Bearer {JUDGE_KEY}"} if JUDGE_KEY else {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         out = json.load(resp)
+    u = out.get("usage") or {}
+    USAGE["calls"] += 1
+    USAGE["prompt_tokens"] += u.get("prompt_tokens", 0)
+    USAGE["completion_tokens"] += u.get("completion_tokens", 0)
+    USAGE["reasoning_tokens"] += (u.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
     text = out["choices"][0]["message"]["content"] or ""
     s, e = text.find("{"), text.rfind("}")
     if s < 0 or e < 0:

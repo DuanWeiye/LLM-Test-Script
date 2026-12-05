@@ -10,6 +10,23 @@ SCRATCH = os.path.dirname(os.path.abspath(__file__))
 _MT_MULT = float(os.environ.get("EVAL_MAX_TOKENS_MULT", "1"))
 _MT_MIN = int(os.environ.get("EVAL_MAX_TOKENS_MIN", "0"))
 
+
+def relax_max_tokens(mt):
+    """思考模型的输出预算兜底：按 EVAL_MAX_TOKENS_MULT/MIN 放宽用例给的 max_tokens。
+
+    抽成公共函数是因为有**两条**发请求的路径（eval_lib._one_call 与
+    cases_longctx.ask_long），预算处理必须一致 —— 否则长上下文卷会绕过放宽，
+    对思考模型固定按 300~400 掐，把「思考吃光预算、正文被截断」记成答错。
+    默认 MULT=1 / MIN=0 时原样返回，不改变历史口径。
+    """
+    return max(int(mt * _MT_MULT), _MT_MIN, mt)
+
+
+# 前缀缓存提示：llama.cpp 认 `cache_prompt`（同一篇长文问多问只 prefill 一次），
+# 但**云端 OpenAI 兼容端点不认**，会直接 400（实测 Gemini：Unknown name "cache_prompt"）。
+# 默认发（本机历史行为不变）；跑云端端点时设 EVAL_CACHE_PROMPT=0 关掉。
+CACHE_PROMPT = os.environ.get("EVAL_CACHE_PROMPT", "1") == "1"
+
 # 采样参数：**默认一个都不发**，让端点按各模型自己的官方推荐设定跑（2026-08-02 主人定的方向）。
 # 理由：温度 0（贪心）虽然确定性好、单次即可下结论，但它偏离各模型的 generation_config
 # ——不少模型明确 do_sample=true，贪心属于「没按说明书用」，对经 RL 对齐的模型（尤其推理/agentic）
@@ -24,6 +41,19 @@ _TOP_K = os.environ.get("EVAL_TOP_K")
 
 # 每道题重复几次。温度非 0 之后单次结果就是一次抽样，必须多次才能下结论。
 REPEAT = int(os.environ.get("EVAL_REPEAT", "3"))
+
+# 按题覆盖重复次数：列在 EVAL_ONCE_IDS 里的用例**只跑 1 次**，其余照 REPEAT。
+# 动机：裸卷最费 token 的两组是长上下文（LR，每次重发 ~128K 文档）与多轮（MT，7~8 轮历史），
+# 对它们做「3 次取通过数」的边际信息很小，成本却线性翻三倍。
+# **只省钱、不改判分口径**：结果分母如实写成 x/1，make_report 的百分比仍可与 3 次/题的格子横比。
+# 用法：EVAL_ONCE_IDS=LR1,LR2,LR3,LR4,MT1,MT2,MT3,MT4
+_ONCE_IDS = {s.strip() for s in os.environ.get("EVAL_ONCE_IDS", "").split(",") if s.strip()}
+
+
+def repeat_of(cid):
+    """某道题跑几次：在 EVAL_ONCE_IDS 里的只跑 1 次，其余用全局 REPEAT。"""
+    return 1 if cid in _ONCE_IDS else REPEAT
+
 
 # seed 起点。默认 0 → seed 用 1..REPEAT。
 # 想给同一个模型再跑一轮**独立**样本（例如判断某处差异是真信号还是采样噪声）时，
@@ -77,15 +107,27 @@ def apply_sampling(body, temperature=None):
         body["top_k"] = int(_TOP_K)
     return body
 
+# 有的端点**根本不接受 seed 字段**，会直接 400（实测 Gemini 的 OpenAI 兼容层：
+#   Unknown name "seed"），而不是像旧注释以为的「云端多半忽略」。llama.cpp 认 seed，
+# 所以本机行为不变；跑这类端点时设 EVAL_OMIT_SEED=1 不发 seed。
+# 代价：拿不到「换 seed 的独立采样」，但云端本来就是纯随机，无妨。
+OMIT_SEED = os.environ.get("EVAL_OMIT_SEED") == "1"
+
+def apply_seed(body, seed):
+    """按端点能力落定 seed：云端不认 seed 时由 EVAL_OMIT_SEED 关掉（见上）。"""
+    if seed and not OMIT_SEED:
+        body["seed"] = seed
+    return body
+
 def _one_call(model, msgs, temperature=None, seed=0, tools=None, max_tokens=1024):
     """发一次请求并解析响应。单轮 chat 与多轮 chat_turns 共用这个核心，
     保证两者的采样口径、max_tokens 处理、诊断字段完全一致 ——
     分成两份实现迟早会漂，而口径不一致的两组数字是不能放进同一张表的。"""
-    max_tokens = max(int(max_tokens * _MT_MULT), _MT_MIN, max_tokens)
+    max_tokens = relax_max_tokens(max_tokens)
     body = apply_sampling({"model": model, "messages": msgs,
                            "max_tokens": max_tokens, "stream": False}, temperature)
     if seed:
-        body["seed"] = seed
+        body = apply_seed(body, seed)
     if tools:
         body["tools"] = tools
         body["tool_choice"] = "auto"

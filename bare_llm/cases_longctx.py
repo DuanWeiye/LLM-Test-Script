@@ -22,7 +22,7 @@
 import os
 import re
 
-from eval_lib import apply_sampling, post
+from eval_lib import apply_sampling, post, CACHE_PROMPT, relax_max_tokens, apply_seed
 from niah_lib import _filler
 
 # 文档长度（目标 token）。不必像 NIAH 那样跑 4 个档位，但**长度本身就是难度**：
@@ -98,9 +98,10 @@ def ask_long(model, doc, question, max_tokens=400, seed=0):
     body = apply_sampling({"model": model,
                            "messages": [{"role": "system", "content": _SYS},
                                         {"role": "user", "content": doc + "\n\n问题：" + question}],
-                           "max_tokens": max_tokens, "cache_prompt": True})
-    if seed:
-        body["seed"] = seed
+                           "max_tokens": relax_max_tokens(max_tokens)})
+    if CACHE_PROMPT:                 # llama.cpp 专有；云端端点不认会 400（见 eval_lib.CACHE_PROMPT）
+        body["cache_prompt"] = True
+    body = apply_seed(body, seed)    # 云端不认 seed 时由 EVAL_OMIT_SEED 关掉
     d = post(body, timeout=1200)
     msg = d["choices"][0]["message"]
     tm = d.get("timings") or {}

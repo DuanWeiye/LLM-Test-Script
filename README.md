@@ -19,7 +19,8 @@
 ## 快速开始
 
 **前置**：Python 3.10+（裸测只用标准库）、一个 OpenAI 兼容端点、以及 agent 卷所需的
-Docker（评测容器，见下）。开放题判分需要一个端点当裁判，可用 `JUDGE_BASE` / `JUDGE_MODEL`
+Docker（评测容器，见下）。开放题判分需要一个端点当裁判：默认是 DeepSeek 官方 API（`deepseek-flash`，关思考），
+key 读环境变量 `JUDGE_KEY` 或 `DEEPSEEK_API_KEY`；换别的裁判用 `JUDGE_BASE` / `JUDGE_MODEL`
 / `JUDGE_KEY` 覆盖。**本仓库不含任何 key 或代理配置，端点请自行搭建。**
 
 ### 纯裸测
@@ -37,7 +38,9 @@ python3 full_eval_hard.py "my-model" run1       # 难卷
 
 ```bash
 # 0) 建评测镜像（模型在容器里干活；只需一次）
-cd agent/docker && docker build -t llm-eval-agent:1.18.29 . && cd ../..
+cd agent/docker && docker build -t llm-eval-agent:2.2.5 . && cd ../..
+#    ⚠ 裸卷代码执行档（bare_llm/eval_lib.py）默认镜像还是 llm-eval-agent:1.18.29（2026-12-05 前那版，
+#      Dockerfile 在 git 历史里）。新机器上没有它时，给裸卷设 EVAL_DOCKER_IMAGE=llm-eval-agent:2.2.5。
 
 # 1) 配 endpoint（settings/ 已被 .gitignore 忽略，真实 key 不会入库）
 mkdir -p agent/settings
@@ -88,8 +91,8 @@ python3 run_eval.py --report results/results_run1.json
 
 细节与踩坑经过见 [`agent/DESIGN.md`](agent/DESIGN.md) 〇之二节。
 
-> ★ **镜像版本＝评测条件的一部分**：`agent/docker/Dockerfile` 里钉死了 opencode / node /
-> python / pytest 等版本，也就是「模型手上有哪些工具」。改镜像等于换口径，要像换模板那样
+> ★ **镜像版本＝评测条件的一部分**：`agent/docker/Dockerfile` 里写明了 opencode / node /
+> python / pytest 等版本（按内容钉死的只有基础镜像和 opencode，其余重建会漂），也就是「模型手上有哪些工具」。改镜像等于换口径，要像换模板那样
 > 记进报告，不能当成纯运维改动。
 
 ---

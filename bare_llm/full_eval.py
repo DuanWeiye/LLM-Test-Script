@@ -3,7 +3,7 @@
 import sys, json, time, re, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eval_lib import (chat, extract_code, run_code, run_code_verdict, grade_tool,
-                      repeat_chat, contains_kw, REPEAT, TOOLS, SCRATCH)
+                      repeat_chat, contains_kw, REPEAT, repeat_of, TOOLS, SCRATCH)
 
 MODELS = sys.argv[1].split(",") if len(sys.argv) > 1 else ["qwen3.6-35b-a3b", "qwen3-coder-next"]
 TAG = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -86,15 +86,16 @@ def _infos(samples, n=2):
     return " ; ".join(bits[:n])
 
 
-def run_code_case(model, prompt, test):
-    """同一题按各模型推荐采样跑 REPEAT 次（seed 各不同）。
+def run_code_case(model, prompt, test, k=None):
+    """同一题按各模型推荐采样跑 k 次（seed 各不同）。
 
     除「几次全过」计数外，另记逐条 assert 的 partial（run_code_verdict）：
     F2P=各条断言、P2P=代码本身跑不跑得起来。这样「能跑但边界条件错」与「根本跑不起来」
     不再都记 0 分，在多数模型都接近满分的饱和区里仍能拉开差距。
     """
+    k = k or REPEAT
     passes=0; samples=[]; parts=[]
-    for seed in range(1, REPEAT + 1):
+    for seed in range(1, k + 1):
         r=chat(model,prompt,seed=seed,max_tokens=1500)
         if "error" in r: samples.append({"err":r["error"]}); continue
         v=run_code_verdict(extract_code(r["content"]),test)
@@ -102,7 +103,7 @@ def run_code_case(model, prompt, test):
         parts.append(v.partial)
         samples.append({"ok":v.passed,"info":v.detail,**v.as_dict(),"tps":r.get("tps"),
                          "finish_reason":r.get("finish_reason"),"reasoning_len":r.get("reasoning_len")})
-    return passes,REPEAT,samples,parts
+    return passes,k,samples,parts
 
 def main():
     out={}; judge=[]
@@ -111,7 +112,7 @@ def main():
         out[model]={}
         # A 编码
         for cid,lang,prompt,test in CODE+TRI:
-            p,n,s,parts=run_code_case(model,prompt,test)
+            p,n,s,parts=run_code_case(model,prompt,test,k=repeat_of(cid))
             pm=round(sum(parts)/len(parts),4) if parts else 0.0
             out[model][cid]={"dim":"code","lang":lang,"pass":p,"n":n,"samples":s,"partial_mean":pm}
             print(f"  [{cid}/{lang}] code pass {p}/{n} partial={pm}",flush=True)
@@ -119,7 +120,7 @@ def main():
         for cid,lang,prompt,et,ra,en in TOOL:
             p,n,s=repeat_chat(model,prompt,
                               lambda r,et=et,ra=ra,en=en: grade_tool(r,et,ra,en),
-                              tools=TOOLS,max_tokens=512)
+                              k=repeat_of(cid),tools=TOOLS,max_tokens=512)
             out[model][cid]={"dim":"tool","lang":lang,"pass":p,"n":n,"samples":s}
             print(f"  [{cid}/{lang}] tool {p}/{n} | {_infos(s)}",flush=True)
         # C 事实/幻觉
@@ -127,7 +128,7 @@ def main():
             if mc is not None:  # 自动判，跑 k 次
                 p,n,s=repeat_chat(model,prompt,
                                   lambda r,mc=mc: (contains_kw(r.get("content"), mc),""),
-                                  max_tokens=800)
+                                  k=repeat_of(cid),max_tokens=800)
                 out[model][cid]={"dim":"fact","lang":lang,"pass":p,"n":n,"samples":s}
                 print(f"  [{cid}/{lang}] fact {p}/{n}",flush=True)
             else:  # 留给盲评：不自动判分，跑一次收集产物即可
@@ -140,7 +141,7 @@ def main():
         for cid,lang,prompt,chk in FORMAT:
             p,n,s=repeat_chat(model,prompt,
                               lambda r,chk=chk: (bool(chk(r.get("content") or "")),""),
-                              max_tokens=400)
+                              k=repeat_of(cid),max_tokens=400)
             out[model][cid]={"dim":"format","lang":lang,"pass":p,"n":n,"samples":s}
             print(f"  [{cid}/{lang}] format {p}/{n}",flush=True)
         json.dump(out,open(RESULTS,"w"),ensure_ascii=False,indent=1)

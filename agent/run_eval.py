@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -158,15 +160,19 @@ def cmd_self_check(cases, repeat) -> int:
 def cmd_judge_check(cases) -> int:
     """裁判自己先过自检：拿标注好的样本考它，判错太多就不许用它的结论。"""
     from cases import diagnosis
-    print(f"=== 裁判自检：{judge.JUDGE_MODEL} @ {judge.JUDGE_BASE} ===\n")
+    print(f"=== 裁判自检：{judge.JUDGE_MODEL} @ {judge.JUDGE_BASE}"
+          f"  附加字段={json.dumps(judge.JUDGE_EXTRA_BODY, ensure_ascii=False)} ===\n")
+    t0 = time.time()
     rows, acc = judge.check(diagnosis.JUDGE_FIXTURES, diagnosis.RUBRIC)
+    u = judge.USAGE
     for r in rows:
         if r.get("error"):
             print(f"  !! {r['name']}: {r['error']}")
         else:
             print(f"  {'✓' if not r['wrong'] else '✗'} {r['name']:24} 判错 {r['n_wrong']} 项"
                   + (f" → {r['wrong'][:3]}" if r["wrong"] else ""))
-    print(f"\n裁判逐项正确率 {acc:.1%}")
+    print(f"\n裁判逐项正确率 {acc:.1%}  | 耗时 {time.time() - t0:.1f}s，{u['calls']} 次调用，"
+          f"输入 {u['prompt_tokens']} / 输出 {u['completion_tokens']}（其中思考 {u['reasoning_tokens']}）token")
     if acc < 0.9:
         print("!! 裁判不够可靠（<90%），换裁判模型或改判据描述，别拿它的结论写结论。")
         return 1
@@ -328,6 +334,14 @@ def cmd_run(models, cases, stamp, k_override, effort=None) -> int:
     swept = workspace.sweep_stale()
     if swept:
         print(f"（清理了 {swept} 个历史遗留的运行目录）")
+    # 容器不再 --rm（要先读 OOMKilled），进程被强杀时会留下已退出的容器：按 label 清掉，只删已停止的
+    # until=30m：只清 30 分钟前就创建的，免得误删正在并行跑的另一个 run_eval 的容器
+    try:
+        subprocess.run(["docker", "container", "prune", "-f",
+                        "--filter", f"label={runner.DOCKER_LABEL}", "--filter", "until=30m"],
+                       capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        pass    # docker 不可用时第一次运行会在 runner 里明确报错，这里不抢着报
 
     for model in models:
         if not runner.settings_path(model).exists():
@@ -355,6 +369,14 @@ def cmd_run(models, cases, stamp, k_override, effort=None) -> int:
                         # 记在 run 级而不是文件级：加文件级元信息键会被 --judge / --report
                         # 的「遍历每个键都当用例」逻辑吃掉
                         rec["effort"] = effort
+                    # 同理记在 run 级：这条运行用的镜像（外壳版本是口径的一部分）、联网工具查了什么
+                    rec["image_id"] = runner.image_id()
+                    web = runner.web_calls(ctx)     # 来自 opencode 数据库，含子代理会话
+                    if web:
+                        rec["web"] = web
+                    if ctx.get("web_audit_error"):
+                        # 读不到数据库 ≠ 没联网：记下来，事后才知道这条的 web 是空是缺
+                        rec["web_audit_error"] = ctx["web_audit_error"]
                     if case.is_open_ended:
                         rec["result_full"] = ctx["result"]   # 供离线裁判判分/重判
                 finally:

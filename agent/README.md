@@ -4,6 +4,10 @@
 
 > 2026-09-06 从 Claude Code 换成 opencode，原因与实测见 DESIGN.md 的「换壳」一节。
 > **换壳前的成绩与本卷不可比**，RESULTS.md 里的 agent 卷旧列已标注。
+>
+> **2026-12-05 外壳 opencode 1.18.29 → 2.2.5**（镜像 `llm-eval-agent:2.2.5`）：1.18.29 在模型并行调工具后
+> 内存失控（几十秒涨到 50G+ 被杀），只能升。2.x 的系统提示词和工具集整套换了，属于口径变更，
+> **1.18.29 下的 agent 卷成绩与之后的不可横比**。详见 DESIGN.md「〇之三」。
 
 设计说明、用例清单、判分口径、踩过的坑都在 **[DESIGN.md](DESIGN.md)**，接手先读那个。
 
@@ -15,7 +19,7 @@ cd ~/Documents/LLM-Test-Script/agent
 # 1) 跑前先过自检（前两步不花 LLM，几分钟）——确认框架本身是好的
 python3 run_eval.py --baseline               # 量基线 + 用例设计体检
 python3 run_eval.py --oracle                 # 参考解必须条条满分
-python3 run_eval.py --judge-check            # 裁判自己先过考试（这步会调本机模型）
+python3 run_eval.py --judge-check            # 裁判自己先过考试（默认调 DeepSeek API；key 的查找顺序见 core/judge.py）
 
 # 2) 正式评测（25 条用例，单模型约 79 次运行；**必须串行**，别同时跑多个模型）
 python3 run_eval.py --models qwen3.6-35b-a3b --cases all --stamp run1
@@ -31,6 +35,7 @@ python3 run_eval.py --report results/results_run1.json
 
 **不需要任何 sudo / sysctl。** 隔离靠「/tmp 中性工作目录 + 验收测试存保管库 +
 opencode 防泄题三件套（`OPENCODE_CONFIG_DIR` / `OPENCODE_DISABLE_CLAUDE_CODE` / 父链扫描）」三层。
+模型在容器里干活（`llm-eval-agent:2.2.5`，可用 `EVAL_AGENT_IMAGE` 改；内存上限 8g，`EVAL_DOCKER_MEMORY` 可改），超限记成 `⚠中断:内存超限(8g, exit=N)`。框架统一关掉 execute / question / websearch；webfetch 的 URL（含子代理里的）记在结果的 `web` 字段。
 **父链上出现 AGENTS.md 会直接报错中止**——那不是误报，是在替你挡一次静默污染，见 DESIGN.md。
 
 ### 报告怎么读
