@@ -142,7 +142,60 @@ MODEL_TAG = {
     # 所以同一列里既有裸卷也有 agent 卷成绩，不用像 handoff 草案那样拆成两列。
     "qwen3.6-35b-a3b-0906":    "_q36_0906",
     "qwen3.8-27b-0906":        "_q38_0906",
+    # 2026-10-17：漂移锚点（P0-5）。同一生产配置的 27b 在 0906 之后 41 天重跑，只有裸卷主卷；
+    # 结果 JSON 的模型键已改成本列名。差 ≤3 分算没漂移。
+    "qwen3.8-27b-1017":        "_q38_1017",
     "qwen3.8-flash-next-0906": "_fn_0906",
+    # ── 2026-10-14：Gemini 4 Argon（云端）──────────────────────────────────
+    # 本表第一列**非本机 llama-swap**的模型：走 Google 的 OpenAI 兼容层
+    # (generativelanguage.googleapis.com/v1beta/openai)，没有 llama-swap 的 timings
+    # 字段（速度那栏会退化成 completion_tokens/墙钟，跨本地/云端不可比，看分数别看速度）。
+    # 采样与思考档交给 Google 官方默认（Argon 默认 thinking_level=medium），口径与裸卷一致。
+    # 一个 tag 同时喂两卷：bare 读 ab_results{tag}.json / ab_results_hard{tag}.json，
+    # agent 读 results{tag}.json。云端无 llama-swap slot，跑时不需 eval-lock。
+    "gemini-4-argon": "_gemini4argon",
+    # ── 2026-10-17：DeepSeek 官方 API，Flash-Next 低内存选型的智商基线（主人指定）──────────
+    # 请求用的 model id 是 deepseek-flash（10-17 /models 实查＝DeepSeek-V4.1-Flash；旧名
+    # deepseek-v4-flash 已被服务端映射到它），所以与 07-31 的 "deepseek-v4-flash"(_dsflash) 列
+    # 不是同一个模型版本、也不是同一套卷（那列是 09-06 改卷前跑的，没考新增三维度）。
+    # 结果 JSON 里的模型键跑完改成列名（两列 model id 相同会撞键，同 0906 列的惯例）。
+    #   主列 ＝ API 默认模式：**开思考**（effort=high，回复带 reasoning_content）；
+    #          放宽了 EVAL_MAX_TOKENS_MIN=32000 / EVAL_HTTP_TIMEOUT=1200（思考 token 计入 max_tokens）。
+    #   -nt 列 ＝ LLM_EXTRA_BODY='{"thinking":{"type":"disabled"}}'，预算不放宽，与本机 --reasoning off 同口径。
+    # 两轮：run2 设 EVAL_SEED_BASE=3（云端 seed 不保证复现，本来就是独立抽样）。
+    # agent 卷：settings/deepseek-v4.1-flash-1017.json（软链到 deepseek-v4-flash-oc.json），
+    #   跑 `--models deepseek-v4.1-flash-1017 --stamp ds41_1017` 即写 results_ds41_1017.json，键与列名一致。
+    # 跑批脚本在 runs/20261017-deepseek/（不入库）。
+    "deepseek-v4.1-flash-1017":    ["_ds41_1017", "_ds41_1017r2"],
+    "deepseek-v4.1-flash-nt-1017": ["_ds41nt_1017", "_ds41nt_1017r2"],
+    # 2026-10-17：Strata 引擎 + ISTA IQ3_S（llama-swap key fn-strata-iq3s，Flash-Next 低内存选型 P2 候选）。
+    # 不开思考（reasoning_effort none）；裸卷两轮（run2 EVAL_SEED_BASE=3）；agent 卷一轮（stamp strata_1017）。
+    # 结果 JSON 的模型键都已改成本列名。跑批脚本在 runs/20261017-strata/。
+    "fn-strata-iq3s-1017":         ["_strata_1017", "_strata_1017r2"],
+    # 同一 key 第一次误跑：Strata 配置没写 sampling 块、请求又不带 temperature 时服务端**默认贪心**，
+    # 与 0906 的 0.7/0.80/tk20/pp1.5 不同口径。补 sampling 块后重跑得上面的正式列；这列保留作「贪心」对照。
+    "fn-strata-iq3s-greedy-1017":  ["_stratag_1017", "_stratag_1017r2"],
+    # 2026-10-17：同一份 ISTA IQ3_S 权重走 llama.cpp b11541（key fn-ista-iq3s-lazy，0.7/0.80/tk20/pp1.5），
+    # 只跑主卷+回归卷两轮，用来把「量化掉分」和「Strata 引擎掉分」分开。
+    "fn-ista-iq3s-lazy-1017":      ["_a1lcpp_1017", "_a1lcpp_1017r2"],
+    # 2026-10-17：EXL3 4.05bpw（turboderp）经 TabbyAPI（key fn-exl3-405），服务端默认采样 0.7/0.80/tk20/pp1.5，关思考；
+    # 裸卷两轮 + agent 卷一轮（stamp exl3_1017），脚本在 runs/20261017-exl3/。
+    "fn-exl3-405-1017":            ["_exl3_1017", "_exl3_1017r2"],
+    # 2026-10-20：nvidia/Qwen3.8-Flash-Next-FP4-Local（NVFP4 专家 + FP4 n-gram 表）经 vLLM b12x 镜像（key fn-nvfp4），
+    # MoE 走 W4A16 解码 + A4 prefill，服务端关思考、采样 0.7/0.80/tk20/mp0/pp1.5（与上面 EXL3 同口径）；
+    # 裸卷两轮 + agent 卷一轮（stamp nvfp4_1020），脚本在 runs/20261020-fp4local/。
+    "fn-nvfp4-1020":               ["_nvfp4_1020", "_nvfp4_1020r2"],
+    # 2026-11-01：DavidAU/Qwen3.8-27B-TURBO-Fable-Cold-Fusion-735-882-Heretic-Uncensored-NEO-CODER-MAX-MTP-GGUF
+    # 的 MTP-Q6_K（commit b9bce7e）经 llama.cpp（key dau27b-q6-mtp，draft-mtp n-max 3，toolfix 模板），
+    # 服务端硬关思考、采样 0.7/0.80/tk20/mp0/pp1.5（与上面 EXL3 同口径，setParams 强制）；
+    # 主人定**只跑一轮**：裸卷 seed 1..3（= E 列第 1 轮同 seed）+ agent 卷一轮（stamp dau27b_1101），脚本在 runs/20261101-davidau27b/。
+    "dau27b-q6-mtp-1101":          "_dau27b_1101",
+    # 2026-12-05：Qwen4-35B-A3B（unsloth GGUF，llama.cpp b12966，draft-mtp n2，服务端关思考、0.7/0.80/tk20/mp0/pp1.5）。
+    # ★ agent 外壳已换 opencode 2.2.5（镜像 llm-eval-agent:2.2.5，关 execute/question/websearch 等），与上面 1.18.29 下的列**不可横比**。
+    # 只跑 agent 卷：Q8＝UD-Q8_K_XL（k=3，另有 k=1 摸底列），Q4＝UD-Q4_K_XL（k=3）。脚本在 runs/20261205-qwen4-v225/。
+    "qwen4-35b-q8-v225-k1":        "_q4q8v225k1_1205",
+    "qwen4-35b-q8-v225":           "_qwen4q8v225_1205",
+    "qwen4-35b-q4-v225":           "_qwen4q4v225_1205",
 }
 
 # 外部环境跑的结果：`agent/results/external_*.json`。
@@ -575,8 +628,11 @@ def main():
                                         "qwen3.8-flash-next,qwen3.8-flash-next-mtp,"
                                         "qwen3.8-flash-next-instr,"
                                         "qwen3.8-27b-prod,"
-                                        "qwen3.6-35b-a3b-0906,qwen3.8-27b-0906,"
-                                        "qwen3.8-flash-next-0906")
+                                        "qwen3.6-35b-a3b-0906,qwen3.8-27b-0906,qwen3.8-27b-1017,"
+                                        "qwen3.8-flash-next-0906,gemini-4-argon,"
+                                        "deepseek-v4.1-flash-1017,deepseek-v4.1-flash-nt-1017,"
+                                        "fn-strata-iq3s-1017,fn-strata-iq3s-greedy-1017,fn-ista-iq3s-lazy-1017,fn-exl3-405-1017,fn-nvfp4-1020,"
+                                        "dau27b-q6-mtp-1101,qwen4-35b-q8-v225,qwen4-35b-q4-v225")
     args = ap.parse_args()
     models = [m.strip() for m in args.models.split(",") if m.strip()]
 
@@ -593,17 +649,28 @@ def main():
            "- **裸卷分主卷与回归卷**（2026-09-06 起）：主卷是仍有区分度的三个维度，选型只看它；",
            "  回归卷是已饱和的五个维度（近期模型几乎全满），题还照跑，但只用来发现退步。",
            "  拆分依据是实测区分度，见 make_report.py 里 CORE_DIMS 的注释。",
-           "- **agent 卷**：统一外壳只换 endpoint（★下表为换壳前的 Claude Code 时代成绩）；",
+           "- **agent 卷**：统一外壳只换 endpoint（★2026-09-06 起外壳＝opencode，跑在评测容器里）；",
            "  格子是 `pass@1 (partial 均值)`，"
            "  pass@1 是全或无（F2P 全过且 P2P 一条没坏），partial 是检查项通过比例。",
+           "- **开放题裁判（2026-10-17 起换人）**：agent 卷两道开放题（诊断类）**10-17 起由 DeepSeek 官方 API",
+           "  `deepseek-flash`（V4.1-Flash，关思考）判**；此前各列是本机 `qwen3.6-35b-a3b` 判的。",
+           "  两个裁判都过了 `--judge-check`（6 份样本逐项 100%），只影响两道开放题，但新旧列之间要知道裁判不同。",
+           "  细节见 `agent/DESIGN.md` 第 5 节。",
+           "- **`deepseek-v4.1-flash-*-1017` 两列**：云端 API，主列＝API 默认（开思考，放宽了输出预算与超时），",
+           "  `-nt` 列＝关思考（与本机不思考同口径）。服务端已把旧名 deepseek-v4-flash 映射到 V4.1-Flash，",
+           "  与 07-31 的 `deepseek-v4-flash` 列不是同一版本、也不是同一套卷；云端模型随厂商更新漂移。",
            "- **外部并进来的模型**（agent 卷表格下方有引用块标注）可能只跑了其中一卷，",
            "  没跑的卷子里不会出现它那一列——是没考，不是考了零分。", "",
            "---", "", "## 一、裸卷", ""]
     out += bare_section(models)
-    out += ["---", "", "## 二、Agent 卷（Claude Code 外壳 · 历史成绩）", "",
+    out += ["---", "", "## 二、Agent 卷（opencode 外壳 · 容器隔离）", "",
             "> **★ 2026-09-06 外壳已从 Claude Code 换成 opencode**（动机：降低模型对单一外壳的",
-            "> 特化优化污染结论；顺带去掉 LiteLLM 那层 Anthropic 协议翻译）。**下表是换壳前的",
-            "> 数字，与今后的 agent 卷成绩不可比**，保留作历史参照。细节见 `agent/DESIGN.md` 第〇节。", ""]
+            "> 特化优化污染结论；顺带去掉 LiteLLM 那层 Anthropic 协议翻译），同时把模型的工作",
+            "> 环境搬进容器（仓库不挂进去，镜像版本＝评测条件的一部分）。",
+            "> **下表是换壳＋容器化之后的成绩，与换壳前的 Claude Code 时代数字不可比。**",
+            "> 换壳前的 agent 卷原始结果 JSON 已在 2026-09-06 的事故中丢失（被测模型跑出工作目录、",
+            "> 删掉了 results/），故本表不含历史列 —— 不是没考，是数据没了。",
+            "> 细节见 `agent/DESIGN.md` 第〇节与〇之二节。", ""]
     out += cc_section(models)
     out += ["---", "", "## 三、超长上下文（NIAH · 已退役）", "",
             "> **★ 已饱和退役**：全部模型在 4 个长度档 × 6 个深度上**全部 6/6 命中**，",
